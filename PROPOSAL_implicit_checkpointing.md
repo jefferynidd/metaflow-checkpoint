@@ -10,9 +10,9 @@
 ## TL;DR
 
 - **Current API**: file-based — users manually manage a staging directory, outside the Metaflow mental model.
-- **Proposal**: two new helpers — `snapshot_artifacts()` serializes `self` attributes into the checkpoint directory; `restore_artifacts()` reads them back. `save()` and the file-based API are unchanged.
-- **New parameters**: `store=` on the decorator controls storage backend; `include`/`exclude` on `snapshot_artifacts()` filter which attributes are saved.
-- **Backward compatible**: both modes compose in the same step and the same checkpoint. Nothing is deprecated.
+- **Proposal**: two new methods — `snapshot_artifact("name")` serializes a `self` attribute into the checkpoint directory; `restore_artifact("name", default=...)` reads it back and returns the value. `save()` and the file-based API are unchanged.
+- **New parameters**: `store=` on the decorator controls storage backend. `restore_artifact()` accepts an optional `default` returned when the attribute is absent from the manifest.
+- **Backward compatible**: both modes compose in the same step and checkpoint. Nothing is deprecated.
 - **One hard dependency**: Differentiated Artifacts — PR #3117 (Netflix/metaflow, under review).
 - **Unchanged**: all existing design decisions (scoping, load policies, `task_identifier`, distributed training).
 
@@ -20,9 +20,7 @@
 
 ## Background
 
-The `@checkpoint` decorator is well-designed for large-scale training — scoping, load policies, and storage architecture are all sound. The gap is ergonomic: managing a staging directory and serializing to disk manually is a separate mental model that most users don't need.
-
-This proposal adds **implicit, object-based checkpointing** as a purely additive layer — syntactic sugar for the 80% case, with no changes for existing users or power users.
+The `@checkpoint` decorator is well-designed for large-scale training — the gap is ergonomic. Managing a staging directory and serializing to disk manually is a separate mental model that most users don't need. This proposal adds implicit checkpointing as a purely additive layer with no changes for existing users.
 
 ---
 
@@ -37,20 +35,17 @@ The original design memo identified four dimensions of flexibility:
 | **When** | At what point in training | Whenever user writes to `current.checkpoint.directory` |
 | **Where** | Storage backend | Metaflow datastore (S3/GCS/etc.) |
 
-A simpler API risks losing flexibility for the 20%. This proposal shows all four dimensions are preserved.
-
 ---
 
 ## What "Implicit" Means Here
 
-**Current** — users write files to `current.checkpoint.directory`, then call `save()` to stamp the directory as a versioned checkpoint:
+**Current** — users write files to `current.checkpoint.directory`, then call `save()`:
 
 ```python
 @checkpoint(load_policy="fresh")
 @step
 def train(self):
     ckpt_dir = current.checkpoint.directory
-    start_epoch = 0
     if current.checkpoint.is_loaded:
         model = load_model(os.path.join(ckpt_dir, "model.pt"))
         start_epoch = load_epoch(ckpt_dir)
@@ -58,65 +53,88 @@ def train(self):
     for epoch in range(start_epoch, self.epochs):
         torch.save(model.state_dict(), os.path.join(ckpt_dir, "model.pt"))
         save_epoch(epoch, ckpt_dir)
-        current.checkpoint.save(name="latest")   # registers directory state
+        current.checkpoint.save(name="latest")
 ```
 
-**Proposed** — `snapshot_artifacts()` and `restore_artifacts()` bridge `self` attributes into the same directory-based flow. `save()` is unchanged:
+**Proposed** — `snapshot_artifact()` / `restore_artifact()` handle serialization; `save()` is unchanged:
 
 ```python
 @checkpoint(load_policy="fresh")
 @step
 def train(self):
-    start_epoch = 0
-    if current.checkpoint.is_loaded:
-        # directory is auto-populated by the load policy
-        current.checkpoint.restore_artifacts()     # reads self from directory
-        model.load_state_dict(self.model_state)
-        start_epoch = self.epoch + 1
+    model, optimizer = init_model()
 
-    for epoch in range(start_epoch, self.epochs):
+    self.epoch = 0
+    self.model_state = model.state_dict()
+    self.optimizer_state = optimizer.state_dict()
+
+    if current.checkpoint.is_loaded:
+        self.epoch = current.checkpoint.restore_artifact("epoch", default=self.epoch)
+        self.model_state = current.checkpoint.restore_artifact("model_state", default=self.model_state)
+        self.optimizer_state = current.checkpoint.restore_artifact("optimizer_state", default=self.optimizer_state)
+        model.load_state_dict(self.model_state)
+        optimizer.load_state_dict(self.optimizer_state)
+
+    for epoch in range(self.epoch, self.epochs):
+        train_one_epoch(model, optimizer)
         self.epoch = epoch
         self.model_state = model.state_dict()
         self.optimizer_state = optimizer.state_dict()
-        current.checkpoint.snapshot_artifacts()    # serializes self into directory
-        current.checkpoint.save(name="latest")     # registers directory state
+        current.checkpoint.snapshot_artifact("epoch")
+        current.checkpoint.snapshot_artifact("model_state")
+        current.checkpoint.snapshot_artifact("optimizer_state")
+        current.checkpoint.save(name="latest")
 ```
 
-`snapshot_artifacts()` / `restore_artifacts()` handle `self` ↔ directory serialization. `save()` stamps the directory — unchanged. On resume, the load policy auto-populates the directory; `restore_artifacts()` reads attributes back from it.
+The **initialize-first** pattern (`default=self.attr`) handles code evolution cleanly: if an attribute is absent from an older checkpoint, the initialized value is used as the fallback with no additional guards needed.
+
+Each `snapshot_artifact()` call updates only that attribute's manifest entry independently, enabling different-frequency snapshotting:
+
+```python
+for epoch in range(self.epoch, self.epochs):
+    self.epoch = epoch
+    self.model_state = model.state_dict()
+    current.checkpoint.snapshot_artifact("epoch")
+    current.checkpoint.snapshot_artifact("model_state")
+    if epoch % 10 == 0:
+        self.optimizer_state = optimizer.state_dict()
+        current.checkpoint.snapshot_artifact("optimizer_state")
+    current.checkpoint.save(name="latest")
+```
 
 ---
 
 ## Addressing the Flexibility Concerns
 
-### What is saved — inferred from `self`, with optional override
+### What is saved — one attribute per call
 
-All public `self` attributes are snapshotted automatically. `include` / `exclude` parameters provide per-call control:
+- `snapshot_artifact("name")` — serializes `self.name`, updates the manifest entry
+- `restore_artifact("name")` — returns the deserialized value; raises if absent and no `default`
+- `restore_artifact("name", default=value)` — returns `default` if attribute absent from manifest
 
 ```python
-current.checkpoint.snapshot_artifacts(exclude=["large_intermediate_tensor"])
+self.epoch = 0
+self.model_state = model.state_dict()
+
+if current.checkpoint.is_loaded:
+    self.epoch = current.checkpoint.restore_artifact("epoch", default=self.epoch)
+    self.model_state = current.checkpoint.restore_artifact("model_state", default=self.model_state)
 ```
 
 ### How it's saved — differentiated serialization
 
-Today everything is pickled. For large ML objects (PyTorch state dicts, NumPy arrays) this is slow and produces large blobs — the core gap `snapshot_artifacts()` exposes.
-
 With Differentiated Artifacts (PR #3117):
-- `snapshot_artifacts()` calls `SerializerStore.get_ordered_serializers()` per attribute and dispatches to the first matching serializer
-- `serialize()` is side-effect-free — returns bytes in memory; `snapshot_artifacts()` writes them to `current.checkpoint.directory` independently of the normal Metaflow artifact store
-- `metaflow-checkpoint` registers no serializers — user extension packages contribute type-aware serializers (PyTorch, NumPy, etc.) that are picked up automatically
+- `snapshot_artifact()` dispatches to `SerializerStore.get_ordered_serializers()` per attribute
+- `serialize()` is side-effect-free — returns bytes in memory; `snapshot_artifact()` writes them to `current.checkpoint.directory` independently of the Metaflow artifact store
+- `metaflow-checkpoint` registers no serializers — user extension packages contribute type-aware serializers (PyTorch, NumPy, etc.) picked up automatically
+- Pickle (priority 9999) is the universal fallback
 
 ### When it's saved — fully user-controlled
 
-`snapshot_artifacts()` and `save()` are independent calls:
-
-- **`snapshot_artifacts()`** — serializes `self` into the directory. Call whenever: every epoch, every N steps, conditionally.
-- **`save()`** — stamps directory state as a checkpoint. Unchanged.
-
-Users control timing of both independently, same as the file-based API.
+- `snapshot_artifact()` — call per attribute, whenever: every epoch, every N steps, conditionally
+- `save()` — stamps directory state as a checkpoint; unchanged
 
 ### Where it's saved — `store=` on the decorator
-
-All artifacts in a checkpoint land in the same location — storage is a per-checkpoint concern, not per-artifact. A new `store=` decorator parameter controls the backend:
 
 ```python
 @checkpoint(load_policy="fresh", store="hf_hub")
@@ -124,7 +142,7 @@ All artifacts in a checkpoint land in the same location — storage is a per-che
 def train(self): ...
 ```
 
-Both `snapshot_artifacts()` and `save()` respect `store=`.
+Both `snapshot_artifact()` and `save()` respect `store=`.
 
 ---
 
@@ -137,41 +155,66 @@ Both `snapshot_artifacts()` and `save()` respect `store=`.
 def train(self):
     model, optimizer = init_model()
 
-    start_epoch = 0
+    self.epoch = 0
+    self.model_state = model.state_dict()
+    self.optimizer_state = optimizer.state_dict()
+
     if current.checkpoint.is_loaded:
-        current.checkpoint.restore_artifacts()
+        self.epoch = current.checkpoint.restore_artifact("epoch", default=self.epoch)
+        self.model_state = current.checkpoint.restore_artifact("model_state", default=self.model_state)
+        self.optimizer_state = current.checkpoint.restore_artifact("optimizer_state", default=self.optimizer_state)
         model.load_state_dict(self.model_state)
         optimizer.load_state_dict(self.optimizer_state)
-        start_epoch = self.epoch + 1
 
-    for epoch in range(start_epoch, self.epochs):
+    for epoch in range(self.epoch, self.epochs):
+        train_one_epoch(model, optimizer)
         self.epoch = epoch
         self.model_state = model.state_dict()
         self.optimizer_state = optimizer.state_dict()
-        current.checkpoint.snapshot_artifacts()
+        current.checkpoint.snapshot_artifact("epoch")
+        current.checkpoint.snapshot_artifact("model_state")
+        current.checkpoint.snapshot_artifact("optimizer_state")
         current.checkpoint.save(name="latest")
 
     self.next(self.evaluate)
 ```
 
-With optional attribute filtering and custom backend:
+With a custom backend and different-frequency snapshotting:
 
 ```python
 @checkpoint(load_policy="fresh", store="hf_hub")
 @step
 def train(self):
-    ...
-    current.checkpoint.snapshot_artifacts(
-        exclude=["large_intermediate_tensor"],
-    )
-    current.checkpoint.save(name="latest")
+    model, optimizer = init_model()
+
+    self.epoch = 0
+    self.model_state = model.state_dict()
+    self.optimizer_state = optimizer.state_dict()
+
+    if current.checkpoint.is_loaded:
+        self.epoch = current.checkpoint.restore_artifact("epoch", default=self.epoch)
+        self.model_state = current.checkpoint.restore_artifact("model_state", default=self.model_state)
+        self.optimizer_state = current.checkpoint.restore_artifact("optimizer_state", default=self.optimizer_state)
+        model.load_state_dict(self.model_state)
+        optimizer.load_state_dict(self.optimizer_state)
+
+    for epoch in range(self.epoch, self.epochs):
+        train_one_epoch(model, optimizer)
+        self.epoch = epoch
+        self.model_state = model.state_dict()
+        current.checkpoint.snapshot_artifact("epoch")
+        current.checkpoint.snapshot_artifact("model_state")
+        if epoch % 10 == 0:
+            self.optimizer_state = optimizer.state_dict()
+            current.checkpoint.snapshot_artifact("optimizer_state")
+        current.checkpoint.save(name="latest")
 ```
 
 ---
 
 ## Backward Compatibility
 
-`save()` and the file-based API are unchanged. Both modes compose naturally — `snapshot_artifacts()` and user-written files both land in the same directory; a single `save()` registers everything:
+`save()` and the file-based API are unchanged. Both modes compose in the same directory; a single `save()` registers everything:
 
 ```python
 @checkpoint(load_policy="fresh")
@@ -179,20 +222,22 @@ def train(self):
 def train(self):
     self.epoch = epoch_num
     self.best_loss = val_loss
-    current.checkpoint.snapshot_artifacts()        # self attrs → directory
+    current.checkpoint.snapshot_artifact("epoch")
+    current.checkpoint.snapshot_artifact("best_loss")
 
-    model.save_pretrained(current.checkpoint.directory)  # files → directory
-    current.checkpoint.save(name="latest")         # registers everything
+    model.save_pretrained(current.checkpoint.directory)
+    current.checkpoint.save(name="latest")
 ```
 
-`restore_artifacts()` uses a manifest file (`__implicit_checkpoint__.json`) written by `snapshot_artifacts()` to know exactly which files map to `self` attributes. User-written files are not in the manifest and are ignored — no ambiguity:
+`restore_artifact()` uses `__implicit_checkpoint__.json` (written by `snapshot_artifact()`) to identify which files map to `self` attributes. User-written files are not in the manifest and are never touched. Implicit files use a `__mf_` prefix to prevent collisions:
 
 ```
 current.checkpoint.directory/
-  __implicit_checkpoint__.json   ← manifest written by snapshot_artifacts()
-  epoch.pkl                      ← self.epoch
-  model_state.pkl                ← self.model_state
-  model.pt                       ← user-written, untouched by restore_artifacts()
+  __implicit_checkpoint__.json   ← manifest
+  __mf_epoch.pkl                 ← self.epoch
+  __mf_best_loss.pkl             ← self.best_loss
+  model.safetensors              ← user-written, untouched
+  config.json                    ← user-written, untouched
 ```
 
 ---
@@ -201,10 +246,10 @@ current.checkpoint.directory/
 
 Worth adopting opportunistically — none are prerequisites.
 
-- **task_step_completed_ctx + is_cloned (v2.19.23)**: unified hook that directly exposes retry state via `is_cloned`, replacing fragile private-internals detection that `load_policy="fresh"` currently depends on.
-- **UserStepDecorators as StepMutators (v2.19.23)**: `@checkpoint` can now inherit from both `UserStepDecorator` and `StepMutator` in a single class.
+- **task_step_completed_ctx + is_cloned (v2.19.23)**: exposes retry state via `is_cloned`, replacing fragile private-internals detection in `load_policy="fresh"`.
+- **UserStepDecorators as StepMutators (v2.19.23)**: `@checkpoint` can inherit from both `UserStepDecorator` and `StepMutator`.
 - **Custom Click parameter types (v2.19.22)**: `load_policy` can be a typed `click.ParamType` with tab-completion and parse-time validation.
-- **Free-threaded Python (v2.19.15)**: relevant only if async checkpointing is pursued — background saves would need proper sync primitives.
+- **Free-threaded Python (v2.19.15)**: relevant only if async checkpointing is pursued.
 
 ---
 
@@ -212,7 +257,7 @@ Worth adopting opportunistically — none are prerequisites.
 
 ### Differentiated Artifacts (hard blocker)
 
-Without this, `snapshot_artifacts()` falls back to pickle — workable for small objects, impractical for multi-GB model weights.
+Without this, `snapshot_artifact()` falls back to pickle — workable for small objects, impractical for multi-GB model weights.
 
 PR #3117 (`Netflix/metaflow`, under review) introduces `SerializerStore`:
 - Priority-ordered dispatch: serializers implement `can_serialize` / `serialize` / `can_deserialize` / `deserialize`
@@ -220,10 +265,8 @@ PR #3117 (`Netflix/metaflow`, under review) introduces `SerializerStore`:
 - `metaflow-checkpoint` is a pure consumer; user extensions contribute type-aware serializers
 - Pickle (priority 9999) is the universal fallback
 
-With PR #3117 merged, `@checkpoint` becomes a thin policy layer (namespace + load policy + task identity) on top of core serialization rather than a parallel storage stack. Serialization strategy only — storage backend is handled separately by `store=`.
-
 ---
 
 ## Open Questions for the Team
 
-1. **Alignment on the UX direction**: is the team open to `snapshot_artifacts()` / `restore_artifacts()` as new helpers for object-based checkpointing, sitting on top of the existing file-based infrastructure?
+1. **Alignment on the UX direction**: is the team open to `snapshot_artifact()` / `restore_artifact()` as new helpers for object-based checkpointing, sitting on top of the existing file-based infrastructure?
