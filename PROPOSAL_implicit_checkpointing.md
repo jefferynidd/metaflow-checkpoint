@@ -10,11 +10,12 @@
 ## TL;DR
 
 - **Current API**: file-based — users manually manage a staging directory, outside the Metaflow mental model.
-- **Proposal**: two new methods — `snapshot_artifact("name")` serializes a `self` attribute into the checkpoint directory; `restore_artifact("name", default=...)` reads it back and returns the value. `save()` and the file-based API are unchanged.
+- **Proposal**: a new `@artifact_checkpoint` decorator (StepMutator + UserStepDecorator) that internally manages `@checkpoint` and exposes two new methods on `current.checkpoint` — `snapshot_artifact("name")` serializes a `self` attribute into the checkpoint directory; `restore_artifact("name", default=...)` reads it back and returns the value. `save()` and the file-based `@checkpoint` API are unchanged.
 - **New parameters**: `store=` on the decorator controls storage backend. `restore_artifact()` accepts an optional `default` returned when the attribute is absent from the manifest.
 - **Backward compatible**: both modes compose in the same step and checkpoint. Nothing is deprecated.
 - **One hard dependency**: Differentiated Artifacts — PR #3117 (Netflix/metaflow, under review).
-- **Unchanged**: all existing design decisions (scoping, load policies, `task_identifier`, distributed training).
+- **Load policy scope**: v1 targets `load_policy="fresh"` and `load_policy="none"` only. `eager` is intentionally deferred — it introduces significant complexity around code evolution across runs and can be added in a follow-up.
+- **Unchanged**: all existing design decisions (scoping, `task_identifier`, distributed training).
 
 ---
 
