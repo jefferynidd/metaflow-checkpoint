@@ -4,6 +4,10 @@ STEP_DECORATORS_DESC = [
         ".machine_learning_utilities.checkpoints.decorator.CheckpointDecorator",
     ),
     (
+        "artifact_checkpoint",
+        ".machine_learning_utilities.checkpoints.artifact.decorator.ArtifactCheckpointDecorator",
+    ),
+    (
         "model",
         ".machine_learning_utilities.modeling_utils.decorator.ModelDecorator",
     ),
