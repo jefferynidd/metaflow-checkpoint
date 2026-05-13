@@ -61,14 +61,14 @@ class ArtifactCheckpointDecorator(CheckpointDecorator):
             {"load_policy": policy, "temp_dir_root": self.attributes.get("temp_dir_root")},
         )
 
-    def step_init(self, flow, graph, step_name, decorators, environment, flow_datastore, logger):
+    def step_init_ctx(self, step_name):
         policy = self.attributes.get("policy", "fresh")
         if policy not in _VALID_POLICIES:
             raise CheckpointException(
                 "@artifact_checkpoint: policy=%r is not supported. Valid policies: %s"
                 % (policy, ", ".join(_VALID_POLICIES))
             )
-        super().step_init(flow, graph, step_name, decorators, environment, flow_datastore, logger)
+        super().step_init_ctx(step_name)
 
     def _setup_checkpointer(
         self,
