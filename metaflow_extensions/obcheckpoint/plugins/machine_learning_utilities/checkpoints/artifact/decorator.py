@@ -16,11 +16,11 @@ Usage::
         current.checkpoint.save()
 """
 
-from ..decorator import CheckpointDecorator, CurrentCheckpointer, merge_dicts_with_precedence
+from ..decorator import CheckpointDecorator, CurrentCheckpointer
 from .checkpointing import ArtifactCurrentCheckpointer
 from ..exceptions import CheckpointException
 
-_VALID_POLICIES = ("fresh", "none")
+_VALID_POLICIES = ("fresh",)
 
 
 class _ArtifactCurrentCheckpointer(ArtifactCurrentCheckpointer, CurrentCheckpointer):
@@ -39,9 +39,8 @@ class ArtifactCheckpointDecorator(CheckpointDecorator):
     Parameters
     ----------
     policy : str, default "fresh"
-        Load policy. Supported values:
-        - "fresh" — loads the most recent checkpoint from the current run on retry.
-        - "none"  — no automatic loading; use `current.checkpoint.directory` manually.
+        Load policy. Currently only "fresh" is supported — loads the most recent
+        checkpoint from the current run on retry.
     """
 
     name = "artifact_checkpoint"
@@ -55,11 +54,10 @@ class ArtifactCheckpointDecorator(CheckpointDecorator):
     }
 
     def _resolve_settings(self):
-        policy = self.attributes.get("policy", "fresh")
-        return merge_dicts_with_precedence(
-            {"load_policy": "fresh"},
-            {"load_policy": policy, "temp_dir_root": self.attributes.get("temp_dir_root")},
-        )
+        return {
+            "load_policy": "fresh",
+            "temp_dir_root": self.attributes.get("temp_dir_root"),
+        }
 
     def step_init_ctx(self, step_name):
         policy = self.attributes.get("policy", "fresh")
