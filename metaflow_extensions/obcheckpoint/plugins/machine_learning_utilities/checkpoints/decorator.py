@@ -622,6 +622,7 @@ class CheckpointDecorator(StepDecorator):
                 self._loaded_checkpoint_lineage,
                 self._load_policy,
             ),
+            checkpointer=self._chkptr,
             interval=3,
         )
 

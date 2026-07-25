@@ -1,7 +1,8 @@
 """
 @artifact_checkpoint — a CheckpointDecorator subclass that sets up an
-ArtifactCurrentCheckpointer as `current.checkpoint`, exposing
-`snapshot_artifact` / `restore_artifact` exclusively on steps that opt in.
+ArtifactCurrentCheckpointer as `current.artifact_checkpoint`, exposing
+`snapshot` (a transaction context manager) / `restore` exclusively on steps
+that opt in.
 
 Usage::
 
@@ -10,10 +11,10 @@ Usage::
     @artifact_checkpoint(policy="fresh")
     @step
     def train(self):
-        self.epoch = current.checkpoint.restore_artifact("epoch", default=0)
+        self.epoch = current.artifact_checkpoint.restore("epoch", default=0)
         ...
-        current.checkpoint.snapshot_artifact("epoch")
-        current.checkpoint.save()
+        with current.artifact_checkpoint.snapshot() as txn:
+            txn.add("epoch")
 """
 
 from ..decorator import CheckpointDecorator, CurrentCheckpointer
@@ -31,16 +32,40 @@ class ArtifactCheckpointDecorator(CheckpointDecorator):
     """
     Enables artifact-based (implicit) checkpointing for a step.
 
-    Replaces `current.checkpoint` with an extended object that exposes
-    `snapshot_artifact` and `restore_artifact` in addition to the standard
-    file-based API. These methods are not available on steps decorated with
-    plain `@checkpoint`.
+    Exposes `current.artifact_checkpoint` — a distinct object from
+    `current.checkpoint` — with `snapshot`/`restore`/`freshness` in addition to
+    the standard file-based API (`save`/`load`/`list`/`directory`/`is_loaded`).
+    A step cannot be decorated with both `@checkpoint` and `@artifact_checkpoint`.
 
     Parameters
     ----------
     policy : str, default "fresh"
         Load policy. Currently only "fresh" is supported — loads the most recent
         checkpoint from the current run on retry.
+
+    MF Add To Current
+    -----------------
+    artifact_checkpoint -> metaflow_extensions.obcheckpoint.plugins.machine_learning_utilities.checkpoints.artifact.decorator._ArtifactCurrentCheckpointer
+        The `@artifact_checkpoint` decorator makes artifact-based checkpointing
+        available through `current.artifact_checkpoint`.
+
+        `current.artifact_checkpoint.snapshot()` returns a transaction context
+        manager — artifacts added via `.add(name)` inside the `with` block are only
+        serialized and uploaded if the block exits cleanly. `current.artifact_checkpoint.restore(name, default=..., default_factory=...)`
+        reads a previously-snapshotted artifact back, falling back to the given
+        default on cold start or if `name` was never snapshotted.
+        `current.artifact_checkpoint.freshness(name)` reports whether `name` was
+        part of the most recently committed transaction, to detect artifacts whose
+        writing code path was skipped on a later attempt or iteration.
+
+        You can also check `current.artifact_checkpoint.is_loaded`, inspect
+        `current.artifact_checkpoint.info`, and use `current.artifact_checkpoint.directory`
+        exactly as with `current.checkpoint`.
+
+        @@ Returns
+        ----------
+        _ArtifactCurrentCheckpointer
+            The object for handling artifact-based checkpointing within a step.
     """
 
     name = "artifact_checkpoint"
@@ -86,6 +111,15 @@ class ArtifactCheckpointDecorator(CheckpointDecorator):
             temp_dir_root=temp_dir_root,
         )
         return self._chkptr._setup_task_first_load(load_policy, flow)
+
+    def _setup_current(self):
+        from metaflow import current
+
+        current._update_env(
+            {
+                "artifact_checkpoint": self._chkptr,
+            }
+        )
 
 
 artifact_checkpoint = ArtifactCheckpointDecorator

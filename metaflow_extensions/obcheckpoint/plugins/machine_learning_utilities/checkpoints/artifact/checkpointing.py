@@ -2,13 +2,17 @@
 Manifest management, serialization, and the ArtifactCurrentCheckpointer for
 artifact-based (implicit) checkpointing.
 
-Artifacts are serialized to `current.checkpoint.directory` using the `__mf_` prefix
-to avoid collisions with user-written files, and tracked via an atomic JSON manifest.
+Artifacts are serialized to `current.artifact_checkpoint.directory` using the `__mf_`
+prefix to avoid collisions with user-written files, and tracked via an atomic JSON
+manifest. Writes go through `SnapshotTransaction` (see `ArtifactCurrentCheckpointer.snapshot`)
+so that a `with` block is the actual commit boundary: nothing durable changes unless
+the block exits cleanly.
 """
 
 import json
 import os
 import pickle
+import shutil
 import tempfile
 from typing import Any, Callable, Dict, Optional
 
@@ -148,41 +152,120 @@ def _write_manifest(directory: str, manifest: Dict) -> None:
         raise
 
 
+def _is_rank_zero() -> bool:
+    """In @parallel steps, only rank-0 (the control task) should write. Elsewhere, always True."""
+    try:
+        from metaflow import current
+
+        if getattr(current, "parallel", None) is not None:
+            return getattr(current.parallel, "node_index", 0) == 0
+    except Exception:
+        pass
+    return True
+
+
+def _next_generation(manifest: Dict) -> int:
+    """Next monotonic generation number, derived from the manifest itself (no separate counter)."""
+    max_gen = 0
+    for entry in manifest.values():
+        gen = entry.get("metadata", {}).get("generation", 0)
+        if gen > max_gen:
+            max_gen = gen
+    return max_gen + 1
+
+
+class SnapshotTransaction:
+    """
+    A commit boundary for `current.artifact_checkpoint.snapshot()`.
+
+    Names added via `.add()` are serialized into an isolated scratch directory and
+    buffered in memory — nothing touches the real checkpoint directory or manifest yet.
+    On a clean `with`-block exit, the buffered files/entries are moved into the real
+    checkpoint directory, stamped with a new generation, and uploaded via the
+    checkpointer's `save()`. On an exception inside the block, the scratch directory
+    is discarded and nothing durable changes — the transaction never happened.
+
+    Only covers artifacts added via `.add()`. Direct file writes into
+    `current.artifact_checkpoint.directory` (e.g. framework checkpoint writers) are not
+    staged by this transaction and are not rolled back if the block raises.
+    """
+
+    def __init__(self, checkpointer: "ArtifactCurrentCheckpointer", *names: str):
+        self._checkpointer = checkpointer
+        self._scratch_dir = tempfile.TemporaryDirectory(
+            prefix="metaflow_checkpoint_txn_"
+        )
+        self._pending: Dict[str, Dict] = {}
+        for name in names:
+            self.add(name)
+
+    def add(self, name: str) -> None:
+        """
+        Serializes `self.{name}` from the flow into this transaction's scratch space.
+        Staged only — not visible to `restore()` or uploaded until the transaction commits.
+        """
+        if not _is_rank_zero():
+            return
+        obj = getattr(self._checkpointer._flow, name)
+        self._pending[name] = _serialize(obj, name, self._scratch_dir.name)
+
+    def __enter__(self) -> "SnapshotTransaction":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        try:
+            if exc_type is None and self._pending:
+                self._commit()
+        finally:
+            self._scratch_dir.cleanup()
+        return False
+
+    def _commit(self) -> None:
+        directory = self._checkpointer.directory
+        manifest = _read_manifest(directory)
+        generation = _next_generation(manifest)
+        for name, entry in self._pending.items():
+            for filename in entry["files"]:
+                shutil.move(
+                    os.path.join(self._scratch_dir.name, filename),
+                    os.path.join(directory, filename),
+                )
+            entry["metadata"]["generation"] = generation
+            manifest[name] = entry
+        _write_manifest(directory, manifest)
+        self._checkpointer.save()
+
+
 class ArtifactCurrentCheckpointer:
     """
     Extends CurrentCheckpointer with artifact-based snapshot/restore methods.
 
     Only available when a step is decorated with `@artifact_checkpoint`.
-    Accessed via `current.checkpoint` — the artifact methods are not present
+    Accessed via `current.artifact_checkpoint` — the artifact methods are not present
     on the base `CurrentCheckpointer` returned by `@checkpoint`.
     """
 
-    def snapshot_artifact(self, name: str) -> None:
+    def snapshot(self, *names: str) -> SnapshotTransaction:
         """
-        Serializes `self.{name}` to `current.checkpoint.directory` and updates the manifest.
+        Opens a snapshot transaction — the commit boundary for artifact snapshots.
 
-        In `@parallel` steps only rank-0 writes; all other workers silently return.
+        Artifacts are only persisted (serialized + uploaded) if the `with` block
+        exits cleanly; an exception inside the block leaves everything durable
+        untouched.
 
-        Parameters
-        ----------
-        name : str
-            The name of the flow attribute to serialize.
-        """
-        from metaflow import current
+        Usage
+        -----
+        with current.artifact_checkpoint.snapshot() as txn:
+            txn.add("weights")
+            txn.add("epoch")
 
-        try:
-            if getattr(current, "parallel", None) is not None:
-                if getattr(current.parallel, "node_index", 0) != 0:
-                    return
-        except Exception:
+        # shorthand when the names are known up front:
+        with current.artifact_checkpoint.snapshot("weights", "epoch"):
             pass
+        """
+        return SnapshotTransaction(self, *names)
 
-        obj = getattr(self._flow, name)
-        manifest = _read_manifest(self.directory)
-        manifest[name] = _serialize(obj, name, self.directory)
-        _write_manifest(self.directory, manifest)
-
-    def restore_artifact(
+    def restore(
         self,
         name: str,
         *,
@@ -210,7 +293,7 @@ class ArtifactCurrentCheckpointer:
         """
         if default_factory is not None and default is not None:
             raise CheckpointException(
-                "restore_artifact('%s'): provide either 'default' or 'default_factory', not both"
+                "restore('%s'): provide either 'default' or 'default_factory', not both"
                 % name
             )
 
@@ -227,10 +310,46 @@ class ArtifactCurrentCheckpointer:
             raise CheckpointException(
                 "Checkpoint has no implicit manifest. "
                 "If the previous attempt used the file-based API, use load_policy='none' "
-                "and migrate manually via current.checkpoint.directory."
+                "and migrate manually via current.artifact_checkpoint.directory."
             )
 
         if name not in manifest:
             return _resolve_default()
 
         return _deserialize(self.directory, manifest[name])
+
+    def freshness(self, name: str) -> Dict[str, Optional[Any]]:
+        """
+        Reports how up to date `name`'s manifest entry is relative to the most
+        recently committed snapshot transaction in this checkpoint.
+
+        The checkpoint directory is seeded from the previous attempt's checkpoint at
+        task start and only ever grows — an artifact whose writing code path is
+        skipped this attempt (or this iteration) silently keeps its old value. Use
+        this to detect that instead of assuming co-written artifacts are in sync.
+
+        Unlike `restore()`, this reads the manifest directly rather than gating on
+        `is_loaded` — `is_loaded` only reflects whether a checkpoint was loaded from
+        a *previous* attempt at task start, but transactions committed so far in the
+        *current* attempt already update the on-disk manifest and are exactly what
+        this is meant to detect skew across.
+
+        Returns
+        -------
+        Dict with:
+            "generation": the generation `name` was last committed in, or None if
+                `name` has never been snapshotted.
+            "is_current": True if `name` was part of the most recently committed
+                transaction in this checkpoint; False if some other artifact has been
+                committed more recently; None if `name` was never snapshotted.
+        """
+        manifest = _read_manifest(self.directory)
+        if name not in manifest:
+            return {"generation": None, "is_current": None}
+
+        generation = manifest[name].get("metadata", {}).get("generation", 0)
+        max_generation = max(
+            (e.get("metadata", {}).get("generation", 0) for e in manifest.values()),
+            default=0,
+        )
+        return {"generation": generation, "is_current": generation == max_generation}

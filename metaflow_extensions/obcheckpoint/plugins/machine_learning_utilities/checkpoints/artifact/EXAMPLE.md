@@ -2,8 +2,13 @@
 
 ## Basic usage
 
-`restore_artifact` handles both the cold-start (no checkpoint) and resume cases via
-`default=` / `default_factory=`. No `is_loaded` guard is needed.
+`current.artifact_checkpoint.restore` handles both the cold-start (no checkpoint) and
+resume cases via `default=` / `default_factory=`. No `is_loaded` guard is needed.
+
+`current.artifact_checkpoint.snapshot()` is a transaction: artifacts added via
+`.add()` inside the `with` block are only serialized and uploaded if the block exits
+cleanly. If an exception is raised inside the block, nothing durable changes — the
+transaction never happened.
 
 ```python
 from metaflow import FlowSpec, artifact_checkpoint, current, retry, step
@@ -14,8 +19,8 @@ class TrainFlow(FlowSpec):
     @artifact_checkpoint(policy="fresh")
     @step
     def train(self):
-        self.epoch = current.checkpoint.restore_artifact("epoch", default=0)
-        self.weights = current.checkpoint.restore_artifact(
+        self.epoch = current.artifact_checkpoint.restore("epoch", default=0)
+        self.weights = current.artifact_checkpoint.restore(
             "weights", default_factory=lambda: init_weights()
         )
 
@@ -23,11 +28,18 @@ class TrainFlow(FlowSpec):
             self.weights, loss = train_one_epoch(self.weights, epoch)
             self.epoch = epoch + 1
 
-            current.checkpoint.snapshot_artifact("epoch")
-            current.checkpoint.snapshot_artifact("weights")
-            current.checkpoint.save()
+            with current.artifact_checkpoint.snapshot() as txn:
+                txn.add("epoch")
+                txn.add("weights")
 
         self.next(self.end)
+```
+
+Names known up front can skip the manual `.add()` calls:
+
+```python
+with current.artifact_checkpoint.snapshot("epoch", "weights"):
+    pass
 ```
 
 ---
@@ -39,50 +51,55 @@ the factory is only called when no checkpoint is loaded, avoiding unnecessary wo
 
 ```python
 # Good — scalar, evaluated immediately
-self.epoch = current.checkpoint.restore_artifact("epoch", default=0)
-self.best_loss = current.checkpoint.restore_artifact("best_loss", default=float("inf"))
+self.epoch = current.artifact_checkpoint.restore("epoch", default=0)
+self.best_loss = current.artifact_checkpoint.restore("best_loss", default=float("inf"))
 
 # Good — expensive object, only constructed on cold start
-self.weights = current.checkpoint.restore_artifact(
+self.weights = current.artifact_checkpoint.restore(
     "weights", default_factory=lambda: load_pretrained_weights()
 )
 
 # Bad — expensive object evaluated unconditionally even when checkpoint exists
 weights = load_pretrained_weights()
-self.weights = current.checkpoint.restore_artifact("weights", default=weights)
+self.weights = current.artifact_checkpoint.restore("weights", default=weights)
 ```
 
-You cannot pass both — `restore_artifact` raises if both are provided.
+You cannot pass both — `restore` raises if both are provided.
 
 ---
 
 ## Composing with direct file writes
 
-`snapshot_artifact` and direct file writes into `current.checkpoint.directory` are
-independent — `save()` bundles everything in the directory together. Use this when
-your framework writes its own files (e.g. `model.save_pretrained`).
+`.add()` and direct file writes into `current.artifact_checkpoint.directory` are
+independent — the transaction's commit uploads everything in the directory together,
+including files a framework wrote directly. Use this when your framework writes its
+own files (e.g. `model.save_pretrained`).
+
+**Caveat:** only `.add()`-managed artifacts are covered by the transaction's
+rollback-on-exception guarantee. A direct file write is not staged by the
+transaction — if the framework call itself throws partway through writing a file,
+that partial file is not cleaned up. Keep direct file writes short-lived and put
+anything you need real rollback semantics for through `.add()` instead.
 
 ```python
 @retry(times=2)
 @artifact_checkpoint(policy="fresh")
 @step
 def train(self):
-    self.epoch = current.checkpoint.restore_artifact("epoch", default=0)
+    self.epoch = current.artifact_checkpoint.restore("epoch", default=0)
 
-    ckpt_dir = current.checkpoint.directory
+    ckpt_dir = current.artifact_checkpoint.directory
 
     for epoch in range(self.epoch, MAX_EPOCHS):
         ...
         self.epoch = epoch + 1
 
-        # Python objects via manifest
-        current.checkpoint.snapshot_artifact("epoch")
+        with current.artifact_checkpoint.snapshot() as txn:
+            # Python objects via manifest
+            txn.add("epoch")
 
-        # Framework file write alongside artifacts
-        model.save_pretrained(ckpt_dir)
-
-        # One save() registers everything
-        current.checkpoint.save()
+            # Framework file write alongside artifacts — not covered by rollback
+            model.save_pretrained(ckpt_dir)
 ```
 
 On restore, the directory contains both the manifest blobs and the framework files.
@@ -91,40 +108,87 @@ On restore, the directory contains both the manifest blobs and the framework fil
 
 ## Different snapshot frequencies
 
-Snapshot cheap state every epoch and expensive state every N epochs. A single
-`save()` per epoch registers whichever artifacts were most recently snapshotted.
-On resume, each artifact independently restores to its own last-written value.
+Snapshot cheap state every epoch and expensive state every N epochs by conditionally
+calling `.add()` inside one transaction. On resume, each artifact independently
+restores to its own last-written value.
 
 ```python
 for epoch in range(self.epoch, MAX_EPOCHS):
     ...
     self.epoch = epoch + 1
 
-    # Light — every epoch
-    current.checkpoint.snapshot_artifact("epoch")
-    current.checkpoint.snapshot_artifact("best_loss")
+    with current.artifact_checkpoint.snapshot() as txn:
+        # Light — every epoch
+        txn.add("epoch")
+        txn.add("best_loss")
 
-    # Heavy — every 3 epochs
-    if self.epoch % 3 == 0:
-        current.checkpoint.snapshot_artifact("weights")
-        current.checkpoint.snapshot_artifact("optimizer_state")
-
-    current.checkpoint.save()
+        # Heavy — every 3 epochs
+        if self.epoch % 3 == 0:
+            txn.add("weights")
+            txn.add("optimizer_state")
 ```
 
 **Watch out:** if a crash occurs between two heavy checkpoints, `weights` and
-`optimizer_state` will restore to the last heavy save, not the latest epoch. This
-is intentional but means `epoch` and `optimizer_state["step"]` can be out of sync
-on the first retry. Design your resume logic to handle this — re-derive any
-secondary state from the restored artifacts rather than assuming they're in sync.
+`optimizer_state` will restore to the last heavy commit, not the latest epoch. This
+is intentional but means `epoch` and `optimizer_state["step"]` can be out of sync on
+the first retry. Use `current.artifact_checkpoint.freshness("weights")` if you need
+to detect this programmatically (see "Detecting stale artifacts" below) rather than
+assuming co-restored artifacts are in sync.
+
+---
+
+## Separately-committed artifact groups (e.g. train loop + eval loop in one step)
+
+Different sections of a step can each open their own transaction for the artifacts
+they own — you don't need to wait for every artifact you might ever want to be ready
+before committing:
+
+```python
+with current.artifact_checkpoint.snapshot("weights", "train_epoch"):
+    pass  # committed as soon as the train loop has produced these
+
+run_eval()
+
+with current.artifact_checkpoint.snapshot("eval_metrics", "eval_epoch"):
+    pass  # committed independently, once eval finishes
+```
+
+This means a crash during `run_eval()` still leaves the just-trained `weights`
+durable — bundling everything into one transaction would have forced you to delay
+committing `weights` until `eval_metrics` was also ready, so a crash unrelated to
+training would lose otherwise-safe training progress.
+
+---
+
+## Detecting stale artifacts
+
+The checkpoint directory is seeded from the previous attempt's full checkpoint at
+task start and only ever grows within an attempt. If a code section that snapshots
+some artifact is skipped — on a later attempt (a bug fix changed a guard condition,
+a different random seed took a different branch) or a later iteration within the
+same attempt (e.g. eval only runs every N epochs) — that artifact's manifest entry
+silently keeps its old value. `restore()` returns it with no error.
+
+`current.artifact_checkpoint.freshness(name)` reports whether `name` was part of the
+most recently committed transaction:
+
+```python
+info = current.artifact_checkpoint.freshness("eval_metrics")
+# {"generation": 3, "is_current": False}  <- some other artifact was committed
+#                                             more recently than eval_metrics
+```
+
+Use this when you need to know that co-restored artifacts might not have been
+written together, instead of assuming they're in sync — e.g. don't average
+`eval_metrics` from an old generation into a decision based on newly-restored
+`weights` without checking `is_current` first.
 
 ---
 
 ## `@parallel` steps
 
-In `@parallel` steps `snapshot_artifact` silently no-ops on all workers except
-rank 0. No guard is needed in user code — only the control task writes to the
-manifest.
+In `@parallel` steps `.add()` silently no-ops on all workers except rank 0. No guard
+is needed in user code — only the control task writes to the manifest.
 
 ```python
 @parallel
@@ -132,9 +196,9 @@ manifest.
 @artifact_checkpoint(policy="fresh")
 @step
 def train(self):
-    # All workers call this; only rank-0 actually writes
-    current.checkpoint.snapshot_artifact("epoch")
-    current.checkpoint.save()
+    # All workers reach this; only rank-0 actually writes
+    with current.artifact_checkpoint.snapshot("epoch"):
+        pass
 ```
 
 Ensure that whatever rank-0 snapshots represents shared state (e.g. model weights
@@ -144,29 +208,28 @@ synced via DDP) — per-worker state will be silently dropped.
 
 ## Common mistakes
 
-**Snapshotting without saving**
+**Adding an artifact but never committing the transaction**
 
-`snapshot_artifact` writes to the local temp directory. Until `save()` is called
-that data is not persisted to the datastore — a crash before `save()` loses it.
+Artifacts staged via `.add()` are only durable once the `with` block exits cleanly.
+Raising inside the block — even after `.add()` — discards the staged writes.
 
 ```python
-# Bad — snapshot but no save before potential crash
-current.checkpoint.snapshot_artifact("epoch")
-result = risky_operation()   # crashes here — snapshot is lost
-current.checkpoint.save()
+# Bad — the exception aborts the whole transaction; epoch is never persisted
+with current.artifact_checkpoint.snapshot() as txn:
+    txn.add("epoch")
+    result = risky_operation()   # raises — nothing in this transaction is saved
 
-# Good — save immediately after snapshotting
-current.checkpoint.snapshot_artifact("epoch")
-current.checkpoint.save()
+# Good — do risky work before or after the transaction, not inside it
 result = risky_operation()
+with current.artifact_checkpoint.snapshot() as txn:
+    txn.add("epoch")
 ```
 
 **Restoring an artifact that was never snapshotted**
 
-`restore_artifact` raises `CheckpointException` if a checkpoint is loaded but the
-manifest is completely empty (e.g. the checkpoint was saved by the file-based API
-with no `snapshot_artifact` calls). If mixing APIs, use `policy="none"` and check
-`is_loaded` manually.
+`restore` raises `CheckpointException` if a checkpoint is loaded but the manifest is
+completely empty (e.g. the checkpoint was saved by the file-based API with no
+`.add()` calls). If mixing APIs, use `policy="none"` and check `is_loaded` manually.
 
 **Combining `@checkpoint` and `@artifact_checkpoint` on the same step**
 
