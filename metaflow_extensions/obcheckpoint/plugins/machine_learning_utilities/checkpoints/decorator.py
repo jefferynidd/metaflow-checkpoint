@@ -496,9 +496,7 @@ class CheckpointDecorator(StepDecorator):
             self.attributes,
         )
 
-    def step_init(
-        self, flow, graph, step_name, decorators, environment, flow_datastore, logger
-    ):
+    def step_init_ctx(self, step_name):
         self.deco_injector = CardDecoratorInjector()
         if (
             self.attributes["load_policy"] is not None
@@ -508,18 +506,17 @@ class CheckpointDecorator(StepDecorator):
                 "`load_policy` of %s is not supported. Supported policies are %s"
                 % (self.attributes["load_policy"], ", ".join(self.LOAD_POLCIES))
             )
-
+        self._check_conflicts(step_name)
         # We add to INTERNAL_ARTIFACTS_SET here because the decorator adds internal artifacts to the
         # flow. Adding to INTERNAL_ARTIFACTS_SET avoids having any crashes when `merge_artifacts`
         # is called.
         INTERNAL_ARTIFACTS_SET.update(
             [TASK_CHECKPOINTS_ARTIFACT_NAME, TASK_LATEST_CHECKPOINT_ARTIFACT_NAME]
         )
-        self._flow_datastore = flow_datastore
-        self._logger = logger
-
+        self._flow_datastore = self.system_ctx.flow_datastore
+        self._logger = self.system_ctx.logger
         self.deco_injector.attach_card_decorator(
-            flow,
+            self.system_ctx.flow,
             step_name,
             CheckpointListRefresher.CARD_ID,
             "blank",
@@ -528,32 +525,15 @@ class CheckpointDecorator(StepDecorator):
         self._chkptr = None
         self._collector_thread = None
 
-    def task_exception(
-        self, exception, step_name, flow, graph, retry_count, max_user_code_retries
-    ):
-        if self._collector_thread is not None:
-            self._collector_thread.stop()
-
-        if self._chkptr is not None:
-            _store_checkpoint_ref_as_data_artifact(flow, retry_count, self._chkptr)
-            self._chkptr.cleanup()
-            self._chkptr = None
-
-    def task_pre_step(
-        self,
-        step_name,
-        task_datastore,
-        metadata,
-        run_id,
-        task_id,
-        flow,
-        graph,
-        retry_count,
-        max_user_code_retries,
-        ubf_context,
-        inputs,
-    ):
+    def task_pre_step_ctx(self, step_name):
         from metaflow import current
+
+        flow = self.system_ctx.flow
+        metadata = self.system_ctx.metadata
+        run_id = self.system_ctx.run_id
+        task_id = self.system_ctx.task_id
+        retry_count = self.system_ctx.retry_count
+        graph = self.system_ctx.graph
 
         set_datastore_context(flow, metadata, run_id, step_name, task_id, retry_count)
         settings = self._resolve_settings()
@@ -561,10 +541,7 @@ class CheckpointDecorator(StepDecorator):
         self._load_policy = load_policy
         resolved_scope = self._resolve_scope()
         gang_scheduled_task = graph[step_name].parallel_step
-
-        temp_dir_root = settings.get(
-            "temp_dir_root",
-        )
+        temp_dir_root = settings.get("temp_dir_root")
 
         if gang_scheduled_task and not getattr(
             current.parallel, "control_task_id", None
@@ -617,14 +594,22 @@ class CheckpointDecorator(StepDecorator):
         )
         self._loaded_checkpoint_lineage = []
         if self._loaded_checkpoint is not None:
-            entries = checkpoint_load_related_metadata(
-                self._loaded_checkpoint, retry_count
-            )
+            entries = checkpoint_load_related_metadata(self._loaded_checkpoint, retry_count)
             metadata.register_metadata(run_id, step_name, task_id, entries)
             checkpoint_list = trace_lineage(flow, self._loaded_checkpoint)
             if checkpoint_list:
                 self._loaded_checkpoint_lineage = checkpoint_list
         self._setup_current()
+
+    def task_step_completed_ctx(self, step_name, exception=None):
+        if self._collector_thread is not None:
+            self._collector_thread.stop()
+        if self._chkptr is not None:
+            _store_checkpoint_ref_as_data_artifact(
+                self.system_ctx.flow, self.system_ctx.retry_count, self._chkptr
+            )
+            self._chkptr.cleanup()
+            self._chkptr = None
 
     def task_decorate(
         self, step_func, flow, graph, retry_count, max_user_code_retries, ubf_context
@@ -637,6 +622,7 @@ class CheckpointDecorator(StepDecorator):
                 self._loaded_checkpoint_lineage,
                 self._load_policy,
             ),
+            checkpointer=self._chkptr,
             interval=3,
         )
 
@@ -650,16 +636,13 @@ class CheckpointDecorator(StepDecorator):
 
         return partial(_wrapped_step_func, self._collector_thread)
 
-    def task_post_step(
-        self, step_name, flow, graph, retry_count, max_user_code_retries
-    ):
-        if self._collector_thread is not None:
-            self._collector_thread.stop()
-
-        if self._chkptr is not None:
-            _store_checkpoint_ref_as_data_artifact(flow, retry_count, self._chkptr)
-            self._chkptr.cleanup()
-            self._chkptr = None
+    def _check_conflicts(self, step_name):
+        for deco in self.system_ctx.get_step_decorators(step_name):
+            if deco is not self and deco.name in ("checkpoint", "artifact_checkpoint"):
+                raise CheckpointException(
+                    "@checkpoint and @artifact_checkpoint cannot both decorate step '%s'"
+                    % step_name
+                )
 
     def _resolve_scope(self):
         from metaflow import Run, current

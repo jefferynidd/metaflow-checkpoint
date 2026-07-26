@@ -403,17 +403,18 @@ def _derive_appropriate_size(size):
 
 
 class CheckpointsCollector(Thread):
-    def __init__(self, refresher: CardRefresher, interval=1):
+    def __init__(self, refresher: CardRefresher, checkpointer, interval=1):
         super().__init__()
         from metaflow import current
 
         self.current = current
+        self._checkpointer = checkpointer
         self._interval = interval
         self._exit_event = Event()
         self._refresher = refresher
 
     def collect(self):
-        return list(self.current.checkpoint.list(attempt=self.current.retry_count))
+        return list(self._checkpointer.list(attempt=self.current.retry_count))
 
     def final_update(self):
         current_card = self.current.card[self._refresher.CARD_ID]

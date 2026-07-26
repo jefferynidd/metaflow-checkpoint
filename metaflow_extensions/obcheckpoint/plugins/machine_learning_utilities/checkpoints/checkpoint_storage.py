@@ -484,16 +484,42 @@ class CheckpointDatastore(DatastoreInterface):
             version_id,
             "metadata",
         )
-        for _key, store in zip(
-            [_art_key, _md_key],
-            [
-                self.artifact_metadatastore,
-                self.metadata_store,
-            ],
-        ):
-            store._save_metadata(_key, _metadata)
-            if set_latest:
-                store._save_metadata("latest", _metadata)
+
+        # Object stores have no multi-key transactions, so "atomic" here means: never
+        # leave a *new* checkpoint half-registered, and never leave `latest` worse off
+        # than before this call.
+        #
+        # Phase 1: write the versioned key to both stores. Each is a brand-new key
+        # (version_id is unique), so if either write fails, roll back whichever
+        # succeeded — that fully restores the pre-call state since nothing "latest"
+        # related has been touched yet.
+        written_versioned = []
+        try:
+            self.artifact_metadatastore._save_metadata(_art_key, _metadata)
+            written_versioned.append((self.artifact_metadatastore, _art_key))
+            self.metadata_store._save_metadata(_md_key, _metadata)
+            written_versioned.append((self.metadata_store, _md_key))
+        except Exception:
+            for store, key in written_versioned:
+                try:
+                    store.delete(key)
+                except Exception:
+                    pass
+            raise
+
+        # Phase 2: only after both versioned writes have landed, flip the `latest`
+        # pointer. `metadata_store`'s `latest` is what `CheckpointDatastore.latest(
+        # current_task=True)` actually reads for restores, so it is flipped last —
+        # any failure before that leaves restore() still resolving to the previous
+        # valid checkpoint instead of an inconsistent pointer. If flipping
+        # `metadata_store`'s `latest` itself fails after `artifact_metadatastore`'s
+        # succeeded, the versioned checkpoint above is still fully valid and
+        # discoverable by key/pathspec — only the cross-store `latest` pointers can be
+        # briefly inconsistent, the same residual gap already documented on `delete()`
+        # not touching `latest`.
+        if set_latest:
+            self.artifact_metadatastore._save_metadata("latest", _metadata)
+            self.metadata_store._save_metadata("latest", _metadata)
         return CheckpointArtifact.from_dict(_metadata)
 
     @allow_safe
